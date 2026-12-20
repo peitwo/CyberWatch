@@ -32,7 +32,8 @@ NEW_COLUMNS = {
 # V0.4.2 新增的审计表结构
 HISTORY_COLUMNS = {
     "id", "event_id", "old_status", "new_status",
-    "reason", "action", "actor_id", "changed_at",
+    "reason", "action", "actor_id", "actor_user_id",
+    "actor_username_snapshot", "change_summary", "changed_at",
 }
 
 
@@ -527,11 +528,11 @@ def test_migration_0005_creates_auth_tables_with_real_foreign_key(tmp_path, in_t
     assert selects(db, "select count(*) from app_user") == [(0,)]
     assert selects(db, "select count(*) from user_session") == [(0,)]
 
-    # 既有数据一字不动，版本推进到 head
+    # 既有数据一字不动，版本推进到 0005
     assert selects(
         db, "select id,title,severity,description,created_at from event order by id"
     ) == events_before
-    assert selects(db, "select version_num from alembic_version") == [(HEAD_REVISION,)]
+    assert selects(db, "select version_num from alembic_version") == [("0005",)]
 
 
 def test_foreign_key_is_enforced_on_user_session(tmp_path, in_tempdir):
@@ -678,6 +679,98 @@ def test_offline_sql_full_upgrade_includes_auth_tables(tmp_path, in_tempdir):
 
     assert "CREATE TABLE app_user" in sql
     assert "CREATE TABLE user_session" in sql
+    assert not db.exists()
+
+
+# ---------------------------------------------------------------------------
+# 9) 真实 actor 审计（0006 = actor_user_id / snapshot / change_summary）
+# ---------------------------------------------------------------------------
+def _seed_legacy_history(db: Path) -> None:
+    con = sqlite3.connect(str(db))
+    try:
+        con.execute(
+            "insert into status_history"
+            " (id, event_id, old_status, new_status, reason, action, actor_id, changed_at)"
+            " values (1, 1, 'open', 'investigating', 'legacy', 'status_change',"
+            " 'local-dev', '2026-12-01 00:00:00')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_migration_0006_preserves_legacy_actor_without_backfill(tmp_path, in_tempdir):
+    db = tmp_path / "actor-audit.db"
+    assert_in_tempdir(db, in_tempdir)
+    cfg = alembic_config(db)
+    command.upgrade(cfg, "0005")
+    seed_old_rows(db)
+    _seed_legacy_history(db)
+
+    command.upgrade(cfg, "head")
+
+    assert set(columns_of(db, "status_history")) == HISTORY_COLUMNS
+    assert selects(
+        db,
+        "select actor_id, actor_user_id, actor_username_snapshot, change_summary"
+        " from status_history where id=1",
+    ) == [("local-dev", None, None, "")]
+    fks = {row[2:5] for row in foreign_keys_of(db, "status_history")}
+    assert fks == {("event", "event_id", "id"), ("app_user", "actor_user_id", "id")}
+    assert indexes_of(db, "status_history")["ix_status_history_actor_user_id"] == (
+        False,
+        ["actor_user_id"],
+    )
+    assert selects(db, "select version_num from alembic_version") == [(HEAD_REVISION,)]
+
+    con = sqlite3.connect(str(db))
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "insert into status_history"
+                " (event_id, old_status, new_status, reason, action, actor_id,"
+                " actor_user_id, actor_username_snapshot, change_summary, changed_at)"
+                " values (1, 'open', 'open', '', 'update', 'ghost', 999,"
+                " 'ghost', 'title', '2026-12-20 00:00:00')"
+            )
+    finally:
+        con.close()
+
+
+def test_downgrade_0006_preserves_legacy_history(tmp_path, in_tempdir):
+    db = tmp_path / "actor-audit-down.db"
+    assert_in_tempdir(db, in_tempdir)
+    cfg = alembic_config(db)
+    command.upgrade(cfg, "0005")
+    seed_old_rows(db)
+    _seed_legacy_history(db)
+    command.upgrade(cfg, "head")
+
+    command.downgrade(cfg, "0005")
+
+    assert columns_of(db, "status_history") == [
+        "id", "event_id", "old_status", "new_status",
+        "reason", "action", "actor_id", "changed_at",
+    ]
+    assert selects(
+        db, "select actor_id, reason from status_history where id=1"
+    ) == [("local-dev", "legacy")]
+    assert selects(db, "select version_num from alembic_version") == [("0005",)]
+
+
+def test_offline_sql_incremental_0005_to_0006(tmp_path, in_tempdir):
+    db = tmp_path / "offline-0506.db"
+    assert_in_tempdir(db, in_tempdir)
+    buffer = io.StringIO()
+    command.upgrade(alembic_config(db, buffer=buffer), "0005:0006", sql=True)
+    sql = buffer.getvalue()
+
+    assert "actor_user_id" in sql
+    assert "actor_username_snapshot" in sql
+    assert "change_summary" in sql
+    assert "FOREIGN KEY(actor_user_id) REFERENCES app_user (id)" in sql
+    assert "CREATE INDEX ix_status_history_actor_user_id" in sql
     assert not db.exists()
 
 

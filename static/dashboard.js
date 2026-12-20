@@ -60,22 +60,25 @@ function syncReasonField() {
 }
 function openEditDialog(id) { const event=findEvent(id); if(!event)return; const form=$('edit-form'); editingOriginalStatus=event.status??'open'; form.elements.namedItem('event_id').value=String(event.id); form.elements.namedItem('title').value=event.title??''; form.elements.namedItem('severity').value=event.severity??'low'; form.elements.namedItem('status').value=event.status??'open'; form.elements.namedItem('description').value=event.description??''; editReason().value=''; syncReasonField(); $('edit-error').textContent=''; $('edit-dialog').showModal(); }
 function openConfirmDialog(id) { const event=findEvent(id); if(!event)return; pendingDeleteId=id; $('confirm-name').textContent=event.title??`#${id}`; $('confirm-dialog').showModal(); }
-/* ---------- 事件详情：基本信息 + 状态变更时间线（全部 textContent 渲染） ---------- */
+/* ---------- 事件详情：基本信息 + 审计时间线（全部 textContent 渲染） ---------- */
 function detailLine(label, value) { const p=document.createElement('p'); p.className='detail-line'; const k=document.createElement('b'); k.textContent=label; const v=document.createElement('span'); v.textContent=String(value??''); p.append(k,v); return p; }
 function renderDetailMeta(event) { const box=$('detail-meta'); box.replaceChildren(); box.append(detailLine('事件标题',event.title),detailLine('风险等级',levels[event.severity]||event.severity),detailLine('生命周期状态',statusLabels[event.status]||event.status),detailLine('创建时间',displayDate(event.created_at))); if(event.deleted_at) box.append(detailLine('归档时间',displayDate(event.deleted_at))); }
 function statusBadge(status) { const span=document.createElement('span'); span.className='pill '+statusClass(status); span.textContent=statusLabels[status]||status; return span; }
+const auditActionLabels={create:'创建事件',update:'编辑字段',status_change:'状态变更',archive:'归档事件',restore:'恢复事件'};
 function renderTimeline(rows) {
   const list=$('timeline'); list.replaceChildren();
-  if(!rows.length){ const li=document.createElement('li'); li.className='timeline-empty'; li.textContent='还没有状态变更记录'; list.append(li); return; }
+  if(!rows.length){ const li=document.createElement('li'); li.className='timeline-empty'; li.textContent='还没有审计记录'; list.append(li); return; }
   for(const row of rows){
     const li=document.createElement('li');
     const head=document.createElement('div'); head.className='timeline-head';
-    if(row.action==='archive'){ const tag=document.createElement('span'); tag.className='pill archive-pill'; tag.textContent='已归档'; head.append(tag); }
-    else{ const arrow=document.createElement('span'); arrow.className='timeline-arrow'; arrow.textContent='→'; head.append(statusBadge(row.old_status),arrow,statusBadge(row.new_status)); }
+    const tag=document.createElement('span'); tag.className='pill archive-pill'; tag.textContent=auditActionLabels[row.action]||row.action; head.append(tag);
+    if(row.action==='status_change'){ const arrow=document.createElement('span'); arrow.className='timeline-arrow'; arrow.textContent='→'; head.append(statusBadge(row.old_status),arrow,statusBadge(row.new_status)); }
     const time=document.createElement('time'); time.className='timeline-time'; time.textContent=displayDate(row.changed_at); head.append(time);
     li.append(head);
-    if(row.reason){ const p=document.createElement('p'); p.className='timeline-reason'; p.textContent=row.reason; li.append(p); }
-    const meta=document.createElement('p'); meta.className='timeline-meta'; meta.textContent=`操作主体：${row.actor_id}　·　动作：${row.action}`;
+    if(row.change_summary){ const p=document.createElement('p'); p.className='timeline-reason'; p.textContent=row.change_summary; li.append(p); }
+    if(row.reason){ const p=document.createElement('p'); p.className='timeline-reason'; p.textContent=`原因：${row.reason}`; li.append(p); }
+    const actor=row.actor_username_snapshot||row.actor_id||'未知操作者';
+    const meta=document.createElement('p'); meta.className='timeline-meta'; meta.textContent=`操作者：${actor}　·　动作：${auditActionLabels[row.action]||row.action}`;
     li.append(meta);
     list.append(li);
   }

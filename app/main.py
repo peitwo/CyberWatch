@@ -6,8 +6,9 @@ V0.5 的结构调整（评审意见 R1-1）：
   `from app.main import Event` 这类导入路径继续可用）；
 - **引擎与会话迁到 `app/database.py`**（切断 `main ↔ auth` 的循环导入）；
 - **认证/会话/CSRF 在 `app/auth.py`**，权限矩阵在 `app/permissions.py`；
-- 本模块的职责收敛为：**组装 + 路由**。既有路由的**函数体一字未改**，
-  只在其装饰器上增加了 `dependencies=[Depends(require(...))]`。
+- 本模块的职责收敛为：**组装 + 路由**。业务写路由通过
+  `Annotated[User, Depends(require(...))]` 接收当前登录用户，
+  以便把真实 actor 与业务修改同事务写入审计历史。
 
 依赖方向（严格单向）：config → database → models → permissions → auth → main
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
@@ -44,8 +46,10 @@ from app.database import (  # noqa: F401  兼容性 re-export
 )
 from app.models import (  # noqa: F401  兼容性 re-export
     ACTION_ARCHIVE,
+    ACTION_CREATE,
     ACTION_RESTORE,
     ACTION_STATUS_CHANGE,
+    ACTION_UPDATE,
     DEFAULT_ACTOR_ID,
     LEGACY_ACTOR_ID,
     SYSTEM_ACTOR_ID,
@@ -117,6 +121,10 @@ def ensure_schema_ready() -> None:
         event_columns = [
             row[1] for row in connection.exec_driver_sql("PRAGMA table_info(event)")
         ]
+        history_columns = [
+            row[1]
+            for row in connection.exec_driver_sql("PRAGMA table_info(status_history)")
+        ]
         existing_tables = {
             row[0]
             for row in connection.exec_driver_sql(
@@ -131,6 +139,14 @@ def ensure_schema_ready() -> None:
         missing.append("event.deleted_at")
     if "status_history" not in existing_tables:
         missing.append("status_history 表")
+    else:
+        for column in (
+            "actor_user_id",
+            "actor_username_snapshot",
+            "change_summary",
+        ):
+            if column not in history_columns:
+                missing.append(f"status_history.{column}")
     # V0.5：认证需要两张新表
     if "app_user" not in existing_tables:
         missing.append("app_user 表")
@@ -237,15 +253,53 @@ if _docs_guard is not None:
 # ---------------------------------------------------------------------------
 # 3) 安全事件（**全部业务 API 必须认证**，V0.5.1 覆盖清单见 permissions.V051_PROTECTED_ROUTES）
 # ---------------------------------------------------------------------------
-@app.post(
-    "/events",
-    response_model=EventRead,
-    status_code=201,
-    dependencies=[Depends(require(Permission.EVENT_CREATE))],
-)
-def create_event(payload: EventCreate, session: SessionDep):
+def _audit_history(
+    *,
+    event: Event,
+    actor: User,
+    action: str,
+    old_status: Status,
+    new_status: Status,
+    reason: str = "",
+    change_summary: str = "",
+) -> StatusHistory:
+    """构造一条真实 actor 审计行；调用方负责与业务修改同事务提交。"""
+    return StatusHistory(
+        event_id=event.id,
+        old_status=old_status,
+        new_status=new_status,
+        reason=reason,
+        action=action,
+        actor_id=actor.username,
+        actor_user_id=actor.id,
+        actor_username_snapshot=actor.username,
+        change_summary=change_summary,
+    )
+
+
+@app.post("/events", response_model=EventRead, status_code=201)
+def create_event(
+    payload: EventCreate,
+    session: SessionDep,
+    current_user: Annotated[User, Depends(require(Permission.EVENT_CREATE))],
+):
     event = Event.model_validate(payload)
     session.add(event)
+    # flush 只取得自增 id，尚未提交；创建与审计仍在同一事务中。
+    session.flush()
+    session.add(
+        _audit_history(
+            event=event,
+            actor=current_user,
+            action=ACTION_CREATE,
+            old_status=event.status,
+            new_status=event.status,
+            change_summary=(
+                "创建事件；初始字段：title、description、"
+                f"severity={event.severity.value}、status={event.status.value}"
+            ),
+        )
+    )
     session.commit()
     session.refresh(event)
     return event
@@ -360,12 +414,13 @@ def list_event_history(event_id: int, session: SessionDep):
     return session.exec(statement).all()
 
 
-@app.patch(
-    "/events/{event_id}",
-    response_model=EventRead,
-    dependencies=[Depends(require(Permission.EVENT_UPDATE))],
-)
-def update_event(event_id: int, payload: EventUpdate, session: SessionDep):
+@app.patch("/events/{event_id}", response_model=EventRead)
+def update_event(
+    event_id: int,
+    payload: EventUpdate,
+    session: SessionDep,
+    current_user: Annotated[User, Depends(require(Permission.EVENT_UPDATE))],
+):
     event = session.get(Event, event_id)
     if event is None:
         raise HTTPException(404, "Event not found")
@@ -377,44 +432,57 @@ def update_event(event_id: int, payload: EventUpdate, session: SessionDep):
     # reason 不是 event 的列，必须在交给 sqlmodel_update 之前取出，
     # 否则会试图给 Event 设置一个不存在的属性。
     reason = data.pop("reason", None)
-    new_status = data.get("status")
+    old_status = event.status
+    new_status = data.get("status", old_status)
+    status_changed = new_status != old_status
 
-    history: StatusHistory | None = None
-    if new_status is not None and new_status != event.status:
-        old_status = event.status
-        # 后端权威校验：前端弹窗只是体验层，直接调 API 也必须被拦下。
-        if requires_status_reason(old_status, new_status) and not (reason or "").strip():
+    # 后端权威校验：前端弹窗只是体验层，直接调 API 也必须被拦下。
+    if status_changed and requires_status_reason(old_status, new_status):
+        if not (reason or "").strip():
             raise HTTPException(
                 422,
                 f"{old_status.value} → {new_status.value} 必须填写原因"
                 "（解决原因 / 重新打开原因）",
             )
-        history = StatusHistory(
-            event_id=event.id,
-            old_status=old_status,
-            new_status=new_status,
-            reason=(reason or "").strip(),
-            action=ACTION_STATUS_CHANGE,
-            actor_id=DEFAULT_ACTOR_ID,
-        )
+
+    # 只审计实际变化。title/description 只记录字段名，避免把正文复制进审计表；
+    # severity/status 记录旧值到新值，便于直接复查关键变化。
+    changed: list[str] = []
+    for field in ("title", "description"):
+        if field in data and data[field] != getattr(event, field):
+            changed.append(field)
+    if "severity" in data and data["severity"] != event.severity:
+        changed.append(f"severity: {event.severity.value} → {data['severity'].value}")
+    if status_changed:
+        changed.append(f"status: {old_status.value} → {new_status.value}")
 
     event.sqlmodel_update(data)
     session.add(event)
-    if history is not None:
-        session.add(history)
-    # 状态修改与审计写入在**同一个事务**里一次提交：
-    # 只要中途抛异常，两者一起回滚，不会出现「状态改了但历史没了」的半截状态。
+    if changed:
+        session.add(
+            _audit_history(
+                event=event,
+                actor=current_user,
+                action=ACTION_STATUS_CHANGE if status_changed else ACTION_UPDATE,
+                old_status=old_status,
+                new_status=new_status,
+                reason=(reason or "").strip(),
+                change_summary="变更字段：" + "、".join(changed),
+            )
+        )
+    # 字段修改与审计写入在**同一个事务**里一次提交：
+    # 只要中途抛异常，两者一起回滚，不会出现「改了但历史没了」的半截状态。
     session.commit()
     session.refresh(event)
     return event
 
 
-@app.delete(
-    "/events/{event_id}",
-    status_code=204,
-    dependencies=[Depends(require(Permission.EVENT_ARCHIVE))],
-)
-def delete_event(event_id: int, session: SessionDep):
+@app.delete("/events/{event_id}", status_code=204)
+def delete_event(
+    event_id: int,
+    session: SessionDep,
+    current_user: Annotated[User, Depends(require(Permission.EVENT_ARCHIVE))],
+):
     """归档事件（软删除）。
 
     不再物理删除数据行：只把 ``deleted_at`` 置为当前时间，事件本体与它的
@@ -429,25 +497,25 @@ def delete_event(event_id: int, session: SessionDep):
     session.add(event)
     # 归档本身也写入审计：状态没变（old == new），靠 action 区分「归档」语义。
     session.add(
-        StatusHistory(
-            event_id=event.id,
+        _audit_history(
+            event=event,
+            actor=current_user,
+            action=ACTION_ARCHIVE,
             old_status=event.status,
             new_status=event.status,
-            reason="",
-            action=ACTION_ARCHIVE,
-            actor_id=DEFAULT_ACTOR_ID,
+            change_summary="归档事件；deleted_at 已设置",
         )
     )
     # 归档标记与审计记录同一事务提交，避免「事件归档了但没留下归档记录」。
     session.commit()
 
 
-@app.post(
-    "/events/{event_id}/restore",
-    response_model=EventRead,
-    dependencies=[Depends(require(Permission.EVENT_RESTORE))],
-)
-def restore_event(event_id: int, session: SessionDep):
+@app.post("/events/{event_id}/restore", response_model=EventRead)
+def restore_event(
+    event_id: int,
+    session: SessionDep,
+    current_user: Annotated[User, Depends(require(Permission.EVENT_RESTORE))],
+):
     """恢复（取消归档）一个已归档事件。
 
     设计要点：
@@ -468,13 +536,13 @@ def restore_event(event_id: int, session: SessionDep):
     event.deleted_at = None
     session.add(event)
     session.add(
-        StatusHistory(
-            event_id=event.id,
+        _audit_history(
+            event=event,
+            actor=current_user,
+            action=ACTION_RESTORE,
             old_status=event.status,
             new_status=event.status,
-            reason="",
-            action=ACTION_RESTORE,
-            actor_id=DEFAULT_ACTOR_ID,
+            change_summary="恢复事件；deleted_at 已清空",
         )
     )
     session.commit()

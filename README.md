@@ -75,6 +75,9 @@ V0.5.1 只交付**认证**（谁能进来）与**路由守卫**（每个接口�
   (`safe_next_path`) 与前端 (`safeNext`) 各校验一次。
 - **已认证页面 `Cache-Control: no-store`**：避免退出后浏览器从缓存里
   把 dashboard 渲染出来。
+- **真实 actor 审计**：事件创建、字段编辑、状态变更、归档与恢复都会在
+  同一事务中写入审计历史，记录 `actor_user_id` 外键、操作时用户名快照、
+  动作、时间与变更摘要。旧的 `local-dev` 历史保留原样，不回填伪造归属。
 
 ## 配置项（环境变量）
 
@@ -105,8 +108,11 @@ Schema 变更全部由 Alembic 负责，应用自身**只做只读结构检查**
 ```
 
 已发布迁移：`0001` 基线 → `0002` `event.status` → `0003` `event.deleted_at`
-→ `0004` `status_history` → `0005` `app_user` / `user_session`。
-`0001`–`0004` 已发布，**不再修改**。
+→ `0004` `status_history` → `0005` `app_user` / `user_session`
+→ `0006` 真实 actor 审计字段。
+`0001`–`0005` 已发布，**不再修改**。`0006` 给 `status_history` 增加
+`actor_user_id` 外键、`actor_username_snapshot` 与 `change_summary`；
+旧历史的 actor 字段保持 `local-dev` / NULL，不做回填。
 
 如果数据库已有 `event` 表但没有 `alembic_version`（老 `create_all()` 路径建的库），
 先认领基线：`alembic stamp 0001` 再 `upgrade head`。
