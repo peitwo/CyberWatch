@@ -26,19 +26,19 @@ from sqlmodel import Field, SQLModel
 # ---------------------------------------------------------------------------
 # 0) 审计动作常量
 # ---------------------------------------------------------------------------
-#: 审计动作类型。当前实现三种：状态变更 / 归档 / 恢复。
+#: 审计动作类型：创建 / 字段编辑 / 状态变更 / 归档 / 恢复。
+ACTION_CREATE = "create"
+ACTION_UPDATE = "update"
 ACTION_STATUS_CHANGE = "status_change"
 ACTION_ARCHIVE = "archive"
 ACTION_RESTORE = "restore"
 
-#: 操作主体（actor）的**开发环境占位身份**（V0.4.2 及以前写入的全部历史行）。
-#: V0.5.1 仍然使用它（真实用户归属在 V0.5.3 落地），语义上代表
-#: 「这条审计记录属于"还没有账号系统"的年代」。
+#: 操作主体（actor）的**开发环境占位身份**（真实 actor 审计落地前写入的历史行）。
+#: 新的业务写操作不再使用它；它只用于识别「还没有账号归属」的旧记录。
 LEGACY_ACTOR_ID = "local-dev"
 
 #: 向后兼容别名：既有代码与测试按 `DEFAULT_ACTOR_ID` 取用。
-#: 注意 —— 它的含义从"新写入的默认值"变成了"历史行标记"，
-#: 但**取值不变**，因此既有断言（`actor_id == "local-dev"`）继续成立。
+#: 注意 —— 它的含义已经从"新写入的默认值"变成"历史行标记"。
 DEFAULT_ACTOR_ID = LEGACY_ACTOR_ID
 
 #: 未来系统动作（自动归档、CLI 批处理、迁移脚本）的 actor 标识。
@@ -100,21 +100,26 @@ class Event(EventBase, table=True):
 
 
 class StatusHistory(SQLModel, table=True):
-    """状态变更历史（只追加的审计日志）。
+    """事件审计历史（只追加的审计日志）。
 
-    每次「状态切换 / 归档 / 恢复」追加一行，**永不修改、永不删除**：
+    每次「创建 / 字段编辑 / 状态切换 / 归档 / 恢复」追加一行，
+    **永不修改、永不删除**：
 
     - 应用层不提供任何修改或删除本表的接口（见 `app/main.py` 的路由清单）；
-    - 唯一写入口是状态变更 / 归档 / 恢复这三条业务链路，且与业务字段修改
-      （状态、deleted_at）**同事务提交**。
+    - 写入口只有上述业务链路，且与业务字段修改**同事务提交**。
 
     ``old_status`` / ``new_status`` 用 ``Status`` 枚举：DDL 类型为 ``VARCHAR(13)``
     （与 ``event.status`` 完全一致），值域由 Pydantic 在写入前把关。
-    归档动作的 old/new 相同（状态本身没变，靠 ``action`` 区分语义）。
+    创建、字段编辑、归档与恢复的 old/new 相同，靠 ``action`` 区分语义。
 
-    ``actor_id`` 是**用户名快照**：V0.4.2 及以前恒为 ``"local-dev"``；
-    V0.5.3 起写入真实登录用户名，并同时写入可空外键 ``actor_user_id``
-    （0006 迁移新增）。历史行**永不回填** —— 不能凭空把旧操作归属给新管理员。
+    真实 actor 同时保存三份信息：
+
+    - ``actor_user_id``：指向 ``app_user.id`` 的可空外键；
+    - ``actor_username_snapshot``：操作发生时的用户名快照，用户改名或停用后仍可读；
+    - ``actor_id``：为兼容既有 API 保留的 actor 标识，新记录同样写用户名。
+
+    旧记录的 ``actor_id`` 为 ``"local-dev"``，新增两列保持 NULL / 空摘要。
+    历史行**永不回填** —— 不能凭空把旧操作归属给新管理员。
     """
 
     __tablename__ = "status_history"
@@ -126,6 +131,15 @@ class StatusHistory(SQLModel, table=True):
     reason: str = Field(default="", max_length=1000)
     action: str = Field(default=ACTION_STATUS_CHANGE, max_length=50)
     actor_id: str = Field(default=LEGACY_ACTOR_ID, max_length=64)
+    actor_user_id: int | None = Field(
+        default=None, foreign_key="app_user.id", index=True
+    )
+    actor_username_snapshot: str | None = Field(default=None, max_length=64)
+    change_summary: str = Field(
+        default="",
+        max_length=1000,
+        sa_column_kwargs={"server_default": ""},
+    )
     changed_at: datetime = Field(default_factory=utcnow)
 
 
@@ -187,6 +201,9 @@ class StatusHistoryRead(SQLModel):
     reason: str
     action: str
     actor_id: str
+    actor_user_id: int | None = None
+    actor_username_snapshot: str | None = None
+    change_summary: str = ""
     changed_at: datetime
 
 

@@ -87,14 +87,16 @@ def test_status_change_writes_one_history_row(client, client_and_engine):
     assert response.status_code == 200, response.text
 
     rows = history_of(engine, event["id"])
-    assert len(rows) == 1
-    row = rows[0]
+    assert [row.action for row in rows] == ["create", "status_change"]
+    row = rows[-1]
     assert row.event_id == event["id"]
     assert row.old_status == Status.open
     assert row.new_status == Status.investigating
     assert row.reason == "开始排查"
     assert row.action == "status_change"
-    assert row.actor_id == "local-dev"          # 开发环境占位身份
+    assert row.actor_id == "admin"
+    assert row.actor_username_snapshot == "admin"
+    assert row.actor_user_id is not None
     assert row.changed_at is not None
 
 
@@ -113,13 +115,14 @@ def test_history_endpoint_returns_timeline_in_order(client, client_and_engine):
 
     body = client.get(f"/events/{eid}/history").json()
     assert [(item["old_status"], item["new_status"]) for item in body] == [
+        ("open", "open"),
         ("open", "investigating"),
         ("investigating", "resolved"),
         ("resolved", "open"),
     ]
-    assert [item["action"] for item in body] == ["status_change"] * 3
-    assert body[1]["reason"] == "已封禁来源 IP"
-    assert body[2]["reason"] == "同样的告警又出现了"
+    assert [item["action"] for item in body] == ["create"] + ["status_change"] * 3
+    assert body[2]["reason"] == "已封禁来源 IP"
+    assert body[3]["reason"] == "同样的告警又出现了"
     # 接口返回顺序必须与直接查库顺序一致（时间线从旧到新）
     assert [item["id"] for item in body] == [row.id for row in history_of(engine, eid)]
 
@@ -141,31 +144,35 @@ def test_every_transition_direction_writes_history(client, client_and_engine):
         f"/events/{eid}", json={"status": "open", "reason": "复发"}
     ).status_code == 200
 
-    assert len(history_of(engine, eid)) == 3
+    assert len(history_of(engine, eid)) == 4  # create + 三次状态变更
 
 
 def test_history_for_missing_event_returns_404(client):
     assert client.get("/events/999999/history").status_code == 404
 
 
-def test_history_is_empty_before_any_change(client, client_and_engine):
+def test_history_starts_with_create_record(client, client_and_engine):
     _, engine = client_and_engine
     event = make_event(client)
-    assert history_of(engine, event["id"]) == []
-    assert client.get(f"/events/{event['id']}/history").json() == []
+    rows = history_of(engine, event["id"])
+    assert [row.action for row in rows] == ["create"]
+    body = client.get(f"/events/{event['id']}/history").json()
+    assert [item["action"] for item in body] == ["create"]
 
 
 # ---------------------------------------------------------------------------
 # 3) 什么时候**不该**写历史
 # ---------------------------------------------------------------------------
-def test_patching_title_only_writes_no_history(client, client_and_engine):
+def test_patching_title_only_writes_update_history(client, client_and_engine):
     _, engine = client_and_engine
     event = make_event(client, status="investigating")
 
     response = client.patch(f"/events/{event['id']}", json={"title": "改了标题而已"})
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "investigating"   # 状态未被牵连
-    assert history_of(engine, event["id"]) == []
+    rows = history_of(engine, event["id"])
+    assert [row.action for row in rows] == ["create", "update"]
+    assert "title" in rows[-1].change_summary
 
 
 def test_patching_same_status_writes_no_history(client, client_and_engine):
@@ -175,14 +182,14 @@ def test_patching_same_status_writes_no_history(client, client_and_engine):
 
     response = client.patch(f"/events/{event['id']}", json={"status": "resolved"})
     assert response.status_code == 200, response.text
-    assert history_of(engine, event["id"]) == []
+    assert [row.action for row in history_of(engine, event["id"])] == ["create"]
 
 
 def test_empty_payload_writes_no_history(client, client_and_engine):
     _, engine = client_and_engine
     event = make_event(client, status="open")
     assert client.patch(f"/events/{event['id']}", json={}).status_code == 200
-    assert history_of(engine, event["id"]) == []
+    assert [row.action for row in history_of(engine, event["id"])] == ["create"]
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +203,7 @@ def test_investigating_to_resolved_requires_reason(client, client_and_engine):
     assert response.status_code == 422, response.text
     # 被拒绝的请求：状态不变、也不留半截历史
     assert client.get(f"/events/{event['id']}").json()["status"] == "investigating"
-    assert history_of(engine, event["id"]) == []
+    assert [row.action for row in history_of(engine, event["id"])] == ["create"]
 
 
 @pytest.mark.parametrize("target", ["open", "investigating"])
@@ -207,7 +214,7 @@ def test_resolved_to_other_requires_reopen_reason(client, client_and_engine, tar
     response = client.patch(f"/events/{event['id']}", json={"status": target})
     assert response.status_code == 422, response.text
     assert client.get(f"/events/{event['id']}").json()["status"] == "resolved"
-    assert history_of(engine, event["id"]) == []
+    assert [row.action for row in history_of(engine, event["id"])] == ["create"]
 
 
 @pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
@@ -227,7 +234,8 @@ def test_optional_direction_accepts_missing_reason(client, client_and_engine):
     response = client.patch(f"/events/{event['id']}", json={"status": "investigating"})
     assert response.status_code == 200, response.text
     rows = history_of(engine, event["id"])
-    assert len(rows) == 1 and rows[0].reason == ""     # 原因可选，落库为空串
+    assert [row.action for row in rows] == ["create", "status_change"]
+    assert rows[-1].reason == ""     # 原因可选，落库为空串
 
 
 def test_reason_explicit_null_returns_422(client):
@@ -247,7 +255,14 @@ def test_reason_too_long_returns_422(client):
 def test_client_cannot_forge_audit_fields(client):
     """审计字段不接受客户端输入：传 actor_id / action 一律 422。"""
     event = make_event(client, status="open")
-    for forged in ({"actor_id": "hacker"}, {"action": "archive"}, {"changed_at": "2000-01-01T00:00:00"}):
+    for forged in (
+        {"actor_id": "hacker"},
+        {"actor_user_id": 999},
+        {"actor_username_snapshot": "hacker"},
+        {"action": "archive"},
+        {"change_summary": "forged"},
+        {"changed_at": "2000-01-01T00:00:00"},
+    ):
         payload = {"status": "investigating", **forged}
         response = client.patch(f"/events/{event['id']}", json=payload)
         assert response.status_code == 422, (forged, response.text)
@@ -346,9 +361,10 @@ def test_archive_writes_audit_record(client, client_and_engine):
     assert client.delete(f"/events/{event['id']}").status_code == 204
 
     rows = history_of(engine, event["id"])
-    assert [row.action for row in rows] == ["status_change", "archive"]
+    assert [row.action for row in rows] == ["create", "status_change", "archive"]
     archive_row = rows[-1]
-    assert archive_row.actor_id == "local-dev"
+    assert archive_row.actor_id == "admin"
+    assert archive_row.actor_username_snapshot == "admin"
     assert archive_row.old_status == Status.resolved
     assert archive_row.new_status == Status.resolved   # 状态本身没变，靠 action 区分
 
@@ -364,8 +380,8 @@ def test_history_still_readable_after_archive(client, client_and_engine):
     assert client.delete(f"/events/{eid}").status_code == 204
 
     body = client.get(f"/events/{eid}/history").json()
-    assert [(item["action"]) for item in body] == ["status_change", "archive"]
-    assert len(history_of(engine, eid)) == 2
+    assert [(item["action"]) for item in body] == ["create", "status_change", "archive"]
+    assert len(history_of(engine, eid)) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -390,13 +406,21 @@ def test_status_and_audit_roll_back_together(client_and_engine, monkeypatch):
     # 让失败的会话随 with 退出而回滚（不在这里手动 rollback，才能证明是事务自身回滚）
     with pytest.raises(IntegrityError):
         with Session(engine) as session:
-            main.update_event(eid, main.EventUpdate(status=Status.investigating), session)
+            actor = session.exec(
+                select(main.User).where(main.User.username == "admin")
+            ).one()
+            main.update_event(
+                eid,
+                main.EventUpdate(status=Status.investigating),
+                session,
+                actor,
+            )
 
     monkeypatch.undo()
 
     # 事务整体回滚：状态没改、审计也没多
     assert event_row(engine, eid).status == Status.open
-    assert history_of(engine, eid) == []
+    assert [row.action for row in history_of(engine, eid)] == ["create"]
 
 
 def test_foreign_key_is_really_enforced(client_and_engine):
@@ -426,4 +450,4 @@ def test_archived_event_row_still_satisfies_foreign_key(client_and_engine):
     # 归档后事件行依然存在（只是 deleted_at 非空），因此外键引用对象没有消失
     row = event_row(engine, eid)
     assert row is not None and row.deleted_at is not None
-    assert len(history_of(engine, eid)) == 2          # status_change + archive
+    assert len(history_of(engine, eid)) == 3          # create + status_change + archive

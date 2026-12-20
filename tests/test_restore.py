@@ -157,9 +157,11 @@ def test_restore_writes_restore_audit_record(client, client_and_engine):
     assert client.post(f"/events/{event['id']}/restore").status_code == 200
 
     rows = history_of(engine, event["id"])
-    assert [row.action for row in rows] == ["archive", "restore"]
+    assert [row.action for row in rows] == ["create", "archive", "restore"]
     restore_row = rows[-1]
-    assert restore_row.actor_id == "local-dev"
+    assert restore_row.actor_id == "admin"
+    assert restore_row.actor_username_snapshot == "admin"
+    assert restore_row.actor_user_id is not None
     assert restore_row.old_status == Status.resolved
     assert restore_row.new_status == Status.resolved  # 状态本身没变，靠 action 区分
 
@@ -224,12 +226,12 @@ def test_history_persists_across_archive_and_restore(client, client_and_engine):
     assert client.post(f"/events/{eid}/restore").status_code == 200
 
     actions = [row.action for row in history_of(engine, eid)]
-    assert actions == ["status_change", "status_change", "archive", "restore"]
+    assert actions == ["create", "status_change", "status_change", "archive", "restore"]
 
     body = client.get(f"/events/{eid}/history").json()
     assert [item["action"] for item in body] == actions
-    assert body[2]["reason"] == ""            # 归档无原因
-    assert body[1]["reason"] == "已处置"       # 原原因未被覆盖
+    assert body[3]["reason"] == ""            # 归档无原因
+    assert body[2]["reason"] == "已处置"       # 原原因未被覆盖
 
 
 def test_archive_restore_archive_round_trip(client, client_and_engine):
@@ -243,7 +245,7 @@ def test_archive_restore_archive_round_trip(client, client_and_engine):
     archive(client, eid)
 
     assert event_row(engine, eid).deleted_at is not None
-    assert [row.action for row in history_of(engine, eid)] == ["archive", "restore", "archive"]
+    assert [row.action for row in history_of(engine, eid)] == ["create", "archive", "restore", "archive"]
     assert [item["id"] for item in client.get("/events/archived").json()] == [eid]
     assert client.get("/events").json() == []
 
@@ -270,13 +272,16 @@ def test_restore_and_audit_roll_back_together(client_and_engine, monkeypatch):
 
     with pytest.raises(IntegrityError):
         with Session(engine) as session:
-            main.restore_event(eid, session)
+            actor = session.exec(
+                select(main.User).where(main.User.username == "admin")
+            ).one()
+            main.restore_event(eid, session, actor)
 
     monkeypatch.undo()
 
     # 事务整体回滚：deleted_at 仍非空（事件**没有**被恢复）、审计也没多
     assert event_row(engine, eid).deleted_at is not None
-    assert [row.action for row in history_of(engine, eid)] == ["archive"]
+    assert [row.action for row in history_of(engine, eid)] == ["create", "archive"]
     assert [item["id"] for item in client.get("/events/archived").json()] == [eid]
 
 
